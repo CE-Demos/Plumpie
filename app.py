@@ -1,194 +1,157 @@
-# app.py (Combined and Improved)
-import gradio as gr
+# app.py
+import streamlit as st
 import os
 import tempfile
-import shutil
-import math
+from media_processing import run_transcription_pipeline, extract_and_upload_last_frame, replace_video_audio
 
-# --- Imports for Editing/Generation Screens ---
-import moviepy.editor as mp
-from moviepy.video.fx import all as vfx
+# --- ⚙️ Configuration ---
+GCS_BUCKET_NAME = "veo_exps_prod"
+TRANSCRIPT_OUTPUT_FOLDER = "CRED_exps/transcripts"
+FRAME_OUTPUT_FOLDER = "CRED_exps/last-frames"
+REPLACED_AUDIO_FOLDER = "CRED_exps/audio-replaced-videos"
 
-# --- Imports from your original script ---
-# This assumes 'video_gen.py' is in the same directory.
-# If it's not, this will raise an error.
-try:
-    from video_gen import process_images_and_generate_videos_pipeline
-    from video_gen import PROJECT_ID as vg_project_id
-except ImportError:
-    print("FATAL ERROR: Could not import from 'video_gen.py'. Make sure it's in the same directory.")
-    # Create dummy variables to allow the UI to load for demonstration
-    vg_project_id = "NOT_FOUND"
-    def process_images_and_generate_videos_pipeline(*args, **kwargs):
-        return "ERROR: 'video_gen.py' not found. Backend is non-functional.", None
 
-# ==============================================================================
-# SECTION 1: BACKEND LOGIC FUNCTIONS
-# ==============================================================================
-
-# --- Handler for your original "Apparel" screen ---
-def gradio_interface_handler(
-    product_images_folder_list,
-    global_first_slate_file_obj,
-    global_last_slate_file_obj,
-    playback_speed: float
-):
-    if not product_images_folder_list:
-        return "Error: No product images provided.", None
-
-    product_image_temp_paths = [f.name for f in product_images_folder_list]
-    global_first_slate_path = global_first_slate_file_obj.name if global_first_slate_file_obj else None
-    global_last_slate_path = global_last_slate_file_obj.name if global_last_slate_file_obj else None
-
-    if playback_speed <= 0:
-        return "Error: Playback speed must be greater than 0.", None
-
-    status_log, generated_final_video_paths = process_images_and_generate_videos_pipeline(
-        product_image_temp_paths,
-        global_first_slate_path,
-        global_last_slate_path,
-        playback_speed
+# --- Reusable UI Widget ---
+def source_input_widget(media_type: str, file_types: list, key_prefix: str):
+    """Creates a reusable widget for selecting a local file or GCS URI."""
+    source_path = None
+    input_method = st.radio(
+        f"Choose {media_type} source:",
+        ("Upload Local File", "Use GCS URI"),
+        horizontal=True,
+        key=f"{key_prefix}_input_method"
     )
-    return status_log, generated_final_video_paths
-
-# --- Handlers for "Creative Generator (Veo)" screen ---
-def generate_video_with_veo_mock(text_prompt, image_prompt, model_version, include_audio, aspect_ratio):
-    print(f"Mock Veo: Received text prompt: '{text_prompt}'")
-    print(f"Mock Veo: Using model version: {model_version}")
-    aspect_ratio_dims = {"16:9 (Landscape)": (1280, 720), "9:16 (Portrait)": (720, 1280), "1:1 (Square)": (1024, 1024)}
-    video_size = (1280, 720)
-    if model_version == "veo2":
-        video_size = aspect_ratio_dims.get(aspect_ratio, video_size)
-    output_dir = tempfile.mkdtemp()
-    output_path = os.path.join(output_dir, "veo_mock_output.mp4")
-    txt_clip = mp.TextClip(text_prompt, fontsize=70, color='white', size=video_size).set_pos('center').set_duration(5)
-    video_clip = txt_clip
-    if image_prompt is not None:
-        img_clip = mp.ImageClip(image_prompt).set_duration(5).set_fps(24).resize(height=video_size[1], width=video_size[0])
-        video_clip = mp.CompositeVideoClip([img_clip.set_pos('center'), txt_clip])
-    audio_codec = "aac" if model_version == "veo3" and include_audio else None
-    video_clip.write_videofile(output_path, fps=24, codec="libx264", audio_codec=audio_codec, logger=None)
-    return output_path
-
-def update_veo_option_visibility(model_choice):
-    if model_choice == "veo2": return gr.update(visible=True), gr.update(visible=False)
-    elif model_choice == "veo3": return gr.update(visible=False), gr.update(visible=True)
-
-# --- Handlers for "Advanced Video Editor" screen ---
-def edit_and_join_videos(files, operations, resolution, aspect_ratio_option):
-    if not files: raise gr.Error("Please upload at least one video file.")
-    input_paths = [file.name for file in files]
-    output_dir = tempfile.mkdtemp()
-    output_path = os.path.join(output_dir, "final_video.mp4")
-
-    if "Concatenate Videos" in operations and len(input_paths) > 1:
-        print("Pipeline Step 1: Concatenating videos...")
-        clips = [mp.VideoFileClip(path) for path in input_paths]
-        processed_clip = mp.concatenate_videoclips(clips)
-        for c in clips: c.close()
-    else:
-        processed_clip = mp.VideoFileClip(input_paths[0])
-
-    if "Change Resolution" in operations:
-        print(f"Pipeline Step 2: Changing resolution to {resolution}p...")
-        processed_clip = processed_clip.fx(vfx.resize, height=int(resolution))
-
-    if "Change Aspect Ratio" in operations:
-        print(f"Pipeline Step 3: Changing aspect ratio ({aspect_ratio_option})...")
-        w, h = processed_clip.size; ar = w / h
-        if aspect_ratio_option == "16:9 to 9:16" and math.isclose(ar, 16/9, rel_tol=0.05):
-            processed_clip = processed_clip.fx(vfx.crop, x_center=w/2, width=h*(9/16))
-        elif aspect_ratio_option == "9:16 to 16:9" and math.isclose(ar, 9/16, rel_tol=0.05):
-            background = mp.ColorClip(size=(h, w), color=(0,0,0), duration=processed_clip.duration)
-            processed_clip = mp.CompositeVideoClip([background, processed_clip.set_position("center")])
-        else:
-            gr.Warning(f"Aspect ratio change skipped: Video was not {aspect_ratio_option.split(' ')[0]}.")
-
-    processed_clip.write_videofile(output_path, codec="libx264", audio_codec="aac", logger=None)
-    processed_clip.close()
-    return output_path
-
-def update_edit_visibility(operations):
-    show_resolution = "Change Resolution" in operations
-    show_aspect_ratio = "Change Aspect Ratio" in operations
-    return gr.update(visible=show_resolution), gr.update(visible=show_aspect_ratio)
-
-
-# ==============================================================================
-# SECTION 2: GRADIO UI DEFINITION
-# ==============================================================================
-
-# --- UI Startup Config ---
-startup_warnings = []
-if not vg_project_id == "veo-testing":
-    startup_warnings.append("WARNING: 'PROJECT_ID' in video_gen.py is not set properly. Some features may be simulated.")
-
-# --- Main App Layout ---
-with gr.Blocks(theme=gr.themes.Ocean()) as demo:
-    gr.Markdown("# 🎬 Plumpy Video Generation and Editing")
-
-    # --- TAB 1: Apparel Video Generator (Your Original App) ---
-    with gr.Tab("Apparel Video Generator"):
-        gr.Markdown("### Create Product Videos from Images\nThis tool generates a video by sequencing product images and adding slates. It simulates frame interpolation.")
-        if startup_warnings: gr.Markdown("\n\n" + "\n".join(startup_warnings))
-        
-        with gr.Row():
-            with gr.Column(scale=1, variant="panel"):
-                product_images_input = gr.File(label="Upload Product Images (select multiple)", file_count="multiple", file_types=['image'])
-                global_first_slate_input = gr.File(label="Optional: Global Initial Slate Image", type="filepath", file_types=['image'])
-                global_last_slate_input = gr.File(label="Optional: Global Final Slate Image", type="filepath", file_types=['image'])
-                playback_speed_input = gr.Number(label="Playback Speed Factor", value=1.0, minimum=0.1, maximum=5.0, step=0.1, info="e.g., 0.5 (slow), 1.0 (normal), 2.0 (fast)")
-                generate_button = gr.Button("Generate Apparel Video", variant="primary")
-            
-            with gr.Column(scale=2):
-                status_log_output = gr.Textbox(label="Pipeline Status Log", lines=15, interactive=False, show_copy_button=True)
-                video_display_output = gr.Video(label="Final Generated Video")
-        
-        generate_button.click(
-            fn=gradio_interface_handler,
-            inputs=[product_images_input, global_first_slate_input, global_last_slate_input, playback_speed_input],
-            outputs=[status_log_output, video_display_output]
+    if input_method == "Upload Local File":
+        uploaded_file = st.file_uploader(
+            f"Choose a local {media_type} file...",
+            type=file_types,
+            key=f"{key_prefix}_uploader"
         )
+        if uploaded_file:
+            # Save to a temp file to get a stable path for processing
+            with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{uploaded_file.name}") as tmp_file:
+                tmp_file.write(uploaded_file.getvalue())
+                source_path = tmp_file.name
+    else:
+        gcs_uri = st.text_input(
+            f"Enter the GCS URI for the {media_type}:",
+            placeholder=f"gs://your-bucket/your-{media_type}.mp4",
+            key=f"{key_prefix}_gcs_uri"
+        )
+        if gcs_uri and gcs_uri.startswith("gs://"):
+            source_path = gcs_uri
+    return source_path
 
-    # --- TAB 2: Creative Video Generator (Veo) ---
-    with gr.Tab("Creative Video Generator (Veo)"):
-        gr.Markdown("### Generate Video from Text and Images\nThis screen simulates using Google's Veo model. Select a model version to see its unique options.")
-        with gr.Row():
-            with gr.Column(scale=1):
-                veo_model = gr.Dropdown(["veo2", "veo3"], label="Select Veo Model Version", value="veo2")
-                veo_aspect_ratio = gr.Radio(["16:9 (Landscape)", "9:16 (Portrait)", "1:1 (Square)"], label="Aspect Ratio (Veo2 only)", value="16:9 (Landscape)", visible=True)
-                veo_audio = gr.Checkbox(label="Include Audio? (Veo3 only)", value=True, visible=False)
-                veo_text = gr.Textbox(label="Text Prompt", info="Describe the video you want to create.")
-                veo_image = gr.Image(type="filepath", label="Optional Image Prompt")
-                veo_generate_btn = gr.Button("Generate Creative Video", variant="primary")
-            with gr.Column(scale=2):
-                veo_output = gr.Video(label="Generated Video")
+# --- Streamlit UI Definition ---
+st.set_page_config(layout="wide")
+st.title("🎬 Media Processing Suite")
 
-        veo_generate_btn.click(fn=generate_video_with_veo_mock, inputs=[veo_text, veo_image, veo_model, veo_audio, veo_aspect_ratio], outputs=veo_output)
-        veo_model.change(fn=update_veo_option_visibility, inputs=veo_model, outputs=[veo_aspect_ratio, veo_audio])
+# --- UI TABS ---
+tab1, tab2, tab3 = st.tabs(["Audio Transcription", "Last Frame Extractor", "Audio Replacement"])
 
-    # --- TAB 3: Advanced Video Editor ---
-    with gr.Tab("Advanced Video Editor"):
-        gr.Markdown("### Edit and Combine Your Videos\nUpload video(s) and select one or more operations to apply. Operations are applied in a fixed order: 1. Concatenate, 2. Resize, 3. Change Aspect Ratio.")
-        with gr.Row():
-            with gr.Column(scale=1):
-                edit_videos_input = gr.File(label="Upload Videos", file_count="multiple", file_types=["video"])
-                edit_operation = gr.CheckboxGroup(["Concatenate Videos", "Change Resolution", "Change Aspect Ratio"], label="Select Operation(s)")
-                resolution_dd = gr.Dropdown([720, 1080, 2160], label="Select Target Resolution (Height)", value=1080, visible=False)
-                aspect_ratio_dd = gr.Dropdown(["16:9 to 9:16", "9:16 to 16:9"], label="Select Aspect Ratio Conversion", value="16:9 to 9:16", visible=False)
-                edit_process_btn = gr.Button("Process Videos", variant="primary")
-            with gr.Column(scale=2):
-                edit_output = gr.Video(label="Final Video")
+# --- TAB 1: AUDIO TRANSCRIPTION ---
+with tab1:
+    st.header("🎙️ Audio Transcription Tool")
+    st.markdown("This tool uses Google's Speech-to-Text API. The final transcript will be saved to your GCS bucket.")
+    
+    transcribe_input_method = st.radio("Choose Input Method", ("Upload a Local File", "Use GCS URI"), horizontal=True, key="transcribe_input")
 
-        edit_process_btn.click(fn=edit_and_join_videos, inputs=[edit_videos_input, edit_operation, resolution_dd, aspect_ratio_dd], outputs=edit_output)
-        edit_operation.change(fn=update_edit_visibility, inputs=edit_operation, outputs=[resolution_dd, aspect_ratio_dd])
+    transcribe_source = None
+    if transcribe_input_method == "Upload a Local File":
+        transcribe_uploaded_file = st.file_uploader("Choose an audio file...", type=['mp3', 'wav', 'm4a', 'flac'], key="audio_uploader")
+        if transcribe_uploaded_file:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{transcribe_uploaded_file.name}") as tmp_file:
+                tmp_file.write(transcribe_uploaded_file.getvalue())
+                transcribe_source = tmp_file.name
+    else:
+        transcribe_gcs_uri = st.text_input("Enter the GCS URI of your audio file:", placeholder="gs://your-bucket/your-audio.mp3", key="audio_gcs")
+        if transcribe_gcs_uri:
+            transcribe_source = transcribe_gcs_uri
+            
+    if st.button("Transcribe Audio", type="primary", key="transcribe_btn"):
+        if not transcribe_source:
+            st.warning("Please upload a file or enter a GCS URI.")
+        else:
+            with st.spinner("Transcription in progress... This may take a few minutes."):
+                result_text, error = run_transcription_pipeline(transcribe_source, GCS_BUCKET_NAME, TRANSCRIPT_OUTPUT_FOLDER)
+            
+            if error:
+                st.error(error)
+            elif result_text is not None:
+                st.subheader("Transcription Result:")
+                st.text_area(label="The following text has also been saved to your GCS bucket.", value=result_text, height=400, key="transcript_output")
+            
+            if not transcribe_source.startswith("gs://") and os.path.exists(transcribe_source):
+                os.remove(transcribe_source)
 
+# --- TAB 2: LAST FRAME EXTRACTOR ---
+with tab2:
+    st.header("🖼️ Last Frame Extractor")
+    st.markdown("Upload a video or provide a GCS URI to extract its final frame. The image will be saved to your GCS bucket.")
 
-# ==============================================================================
-# SECTION 3: LAUNCH THE APP
-# ==============================================================================
-if __name__ == "__main__":
-    print("Starting Gradio App...")
-    print("This app combines the Apparel Video Generator with the Creative Generator and Video Editor.")
-    print("Ensure 'video_gen.py' and its dependencies (google-cloud-storage, rembg, etc.) are available.")
-    demo.launch(server_name="0.0.0.0", server_port=7860)
+    frame_input_method = st.radio("Choose Input Method", ("Upload a Local File", "Use GCS URI"), horizontal=True, key="frame_input")
+    
+    frame_source = None
+    if frame_input_method == "Upload a Local File":
+        frame_uploaded_file = st.file_uploader("Choose a video file...", type=['mp4', 'mov', 'avi'], key="video_uploader")
+        if frame_uploaded_file:
+            temp_dir = tempfile.gettempdir()
+            temp_path = os.path.join(temp_dir, frame_uploaded_file.name)
+
+            with open(temp_path, "wb") as f:
+                f.write(frame_uploaded_file.getvalue())
+                
+            frame_source = temp_path
+    else:
+        frame_gcs_uri = st.text_input("Enter the GCS URI of your video file:", placeholder="gs://your-bucket/your-video.mp4", key="video_gcs")
+        if frame_gcs_uri:
+            frame_source = frame_gcs_uri
+            
+    if st.button("Get Last Frame", type="primary", key="frame_btn"):
+        if not frame_source:
+            st.warning("Please upload a video file or enter a GCS URI.")
+        else:
+            with st.spinner("Processing video and extracting frame..."):
+                frame_bytes, gcs_frame_path, error = extract_and_upload_last_frame(frame_source, GCS_BUCKET_NAME, FRAME_OUTPUT_FOLDER)
+            
+            if error:
+                st.error(error)
+            elif frame_bytes and gcs_frame_path:
+                st.success(f"Frame successfully uploaded to: {gcs_frame_path}")
+                st.image(frame_bytes, caption="Extracted Last Frame")
+            
+            if not frame_source.startswith("gs://") and os.path.exists(frame_source):
+                os.remove(frame_source)
+
+# --- TAB 3: AUDIO REPLACEMENT ---
+with tab3:
+    st.header("🎼 Audio Replacement Tool")
+    st.markdown("Replace the audio track of a video with a new one.")
+    
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("1. Provide the Video")
+        video_source_path = source_input_widget("video", ['mp4', 'mov'], "video_replace")
+
+    with col2:
+        st.subheader("2. Provide the New Audio")
+        audio_source_path = source_input_widget("audio", ['mp3', 'wav'], "audio_replace")
+
+    if st.button("Replace Audio", type="primary", key="replace_audio_btn", use_container_width=True):
+        if not video_source_path or not audio_source_path:
+            st.warning("Please provide both a video and an audio source.")
+        else:
+            with st.spinner("Replacing audio and uploading... This may take a while."):
+                video_bytes, gcs_vid, error = replace_video_audio(video_source_path, audio_source_path, GCS_BUCKET_NAME, REPLACED_AUDIO_FOLDER)
+
+            if error: st.error(error)
+            elif video_bytes and gcs_vid:
+                st.success(f"Final video uploaded to: {gcs_vid}")
+                st.subheader("Preview of Final Video")
+                st.video(video_bytes)
+
+            # Clean up temporary local files
+            if video_source_path and not video_source_path.startswith("gs://") and os.path.exists(video_source_path):
+                os.remove(video_source_path)
+            if audio_source_path and not audio_source_path.startswith("gs://") and os.path.exists(audio_source_path):
+                os.remove(audio_source_path)
