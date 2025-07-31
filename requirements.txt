@@ -4,3 +4,5 @@ streamlit
 movis
 vidpy
 moviepy==1.0.3
+google-cloud-aiplatform
+requests
