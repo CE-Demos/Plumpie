@@ -307,6 +307,8 @@ def generate_tts_audio(text_segment: str, audio_styling_prompt: str, output_path
                 ]
             )))
 
+    final_audio_file_name = None
+    api_error_message = ""
     file_index = 0
     print(model)
     for chunk in client.models.generate_content_stream(
@@ -330,15 +332,21 @@ def generate_tts_audio(text_segment: str, audio_styling_prompt: str, output_path
             if file_extension is None:
                 file_extension = ".wav"
                 data_buffer = convert_to_wav(inline_data.data, inline_data.mime_type)
-            final_audio_file = save_binary_file(f"{output_path}{file_name}{file_extension}", data_buffer)
-            final_audio_file_name = f"{output_path}{file_name}{file_extension}"
+            final_audio_file_name = save_binary_file(f"{output_path}{file_name}{file_extension}", data_buffer)
 
 
         else:
-            print(chunk.text)
+            # If we get a text chunk, it's likely an error message from the API.
+            if chunk.text:
+                api_error_message += chunk.text
+
+    if not final_audio_file_name:
+        error_details = "The API did not return any audio data."
+        if api_error_message:
+            error_details += f" The following message was received: '{api_error_message.strip()}'"
+        raise RuntimeError(f"Failed to generate audio file for segment: '{text_segment}'\nDetails: {error_details}")
 
     return final_audio_file_name
-
 
 
 def generate_veo_video(dialogue_segment: str, character_prompt: str, character_image_gcs_uri: Optional[str], output_gcs_uri: str, local_download_path: str):
@@ -432,7 +440,7 @@ def replace_video_audio(video_path: str, audio_path: str, output_path: str):
     if 'final_video_track' in locals():
         final_video_track.close()
     final_clip.close()
-    print(f"   Final combined video saved to {output_path}")
+    print(f"   Audio replaced video saved to {output_path}")
 
 def dialogue_to_video_pipeline(full_dialogue: str, character_description: str, audio_styling_description: str, character_image_gcs_uri: Optional[str] = None):
     """The main pipeline orchestrator."""
@@ -494,9 +502,9 @@ if __name__ == "__main__":
     Your current credit score is an impressive 796. Indicating a strong credit profile. Notably, you have a green payment history with no missed payments in the last 12 months which is a significant positive. Additionally, you maintain a good mix of credit types, including both secured and unsecured loans. Which further enhances your credit worthiness. However, there are a few areas that could be impacting, your score negatively. Mostly you have a high current balance on personal loans. With a combined total of 1663203, rupees across multiple active personal loans, which exceeds the 1500000 rupees threshold is could raise concerns for lenders regarding your debt management. For the more, you have multiple active personal loans, three in total, which can also be viewed unfavorably as it may indicate. Over-leveraged to improve your credit score. It is crucial to continue making timely payments as you have been doing and consider strategies to reduce your personal loan balances paying down. These loans will not only lower your current balance but also improve
     Overall credit, utilization ratio. Additionally, if possible, consolidating your loans, or refinancing to lower interest rates could help manage your dad more effectively, keep up the excellent payment Behavior as it is the most impactful factor in maintaining and improving your credit score.
     """
-    character = "A professional and confident CEO in a modern office, speaking directly to the camera"
+    character = "A professional and confident male, speaking directly to the camera"
     # New prompt to guide the style of the generated voices
-    audio_styling = "Speaker 1 has an energetic, and enthusiastic Indian male voice. Keep the audio 8 secs long"
+    audio_styling = "Speaker 1 has an energetic manly, and enthusiastic Indian male masculine voice. Keep the audio 8 secs long"
 
     CHARACTER_IMAGE_GCS_URI = "gs://veo_exps_prod/CRED_exps/character_images/indian_male.jpg" 
     
