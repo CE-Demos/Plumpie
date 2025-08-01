@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Union
 import google.auth
 from google.cloud import storage
 import subprocess
+from moviepy.video.fx import all as vfx
 
 # --- Imports for New Gemini TTS ---
 import uuid
@@ -66,7 +67,7 @@ class VeoApiClient:
         # Return the access token.
         return credentials.token
     
-    def generate_video(self, prompt: str, storage_uri: str, model: str = "veo-3.0-generate-preview") -> dict:
+    def generate_video(self, prompt: str, storage_uri: str, model: str = "veo-3.0-generate-preview", input_image: Optional[Dict] = None) -> dict:
 
         self.model_id = model
         url = f"{self.base_url}/projects/{self.project_id}/locations/{self.location}/publishers/google/models/{self.model_id}:predictLongRunning"
@@ -74,8 +75,18 @@ class VeoApiClient:
                 "Authorization": f"Bearer {self._get_access_token()}", 
                 "Content-Type": "application/json; charset=utf-8"
             }
+        # Base instance with the text prompt
+        instance = {
+            "prompt": prompt,
+        }
+        
+        # Add the image to the instance if it's provided
+        if input_image:
+            instance["image"] = input_image
+            
+        # Construct the full request body
         request_body = {
-                "instances": [{"prompt": prompt}], 
+            "instances": [instance], 
                 "parameters": {
                     "aspectRatio": "16:9", 
                     "durationSeconds": 8,
@@ -330,11 +341,31 @@ def generate_tts_audio(text_segment: str, audio_styling_prompt: str, output_path
 
 
 
-def generate_veo_video(dialogue_segment: str, character_prompt: str, output_gcs_uri: str, local_download_path: str):
+def generate_veo_video(dialogue_segment: str, character_prompt: str, character_image_gcs_uri: Optional[str], output_gcs_uri: str, local_download_path: str):
     # This function remains the same
     veo_prompt = f"{character_prompt}, speaking the line: '{dialogue_segment}'"
     print(f"3. Starting Veo generation with prompt: '{veo_prompt[:60]}...'")
-    start_response = veo_client.generate_video(prompt=veo_prompt, storage_uri=output_gcs_uri)
+    
+    # Prepare the image payload for the API call
+    input_image_payload = None
+    if character_image_gcs_uri:
+        # Guess the MIME type from the file extension
+        mime_type, _ = mimetypes.guess_type(character_image_gcs_uri)
+        if mime_type:
+            print(f"   Using character image from GCS: {character_image_gcs_uri}")
+            input_image_payload = {
+                "gcsUri": character_image_gcs_uri,
+                "mimeType": mime_type
+            }
+        else:
+            print(f"   WARNING: Could not determine MIME type for image URI. Skipping image.")
+
+    # Start the generation job, passing the image payload
+    start_response = veo_client.generate_video(
+        prompt=veo_prompt,
+        storage_uri=output_gcs_uri,
+        input_image=input_image_payload
+    )
     operation_name = start_response.get("name", "")
     if not operation_name:
         print("could not fetch operation name")
@@ -374,20 +405,44 @@ def generate_veo_video(dialogue_segment: str, character_prompt: str, output_gcs_
 def replace_video_audio(video_path: str, audio_path: str, output_path: str):
     # This function remains the same
     print("4. Replacing video audio...")
-    video_clip = mp.VideoFileClip(video_path); new_audio_clip = mp.AudioFileClip(audio_path)
-    final_clip = video_clip.set_audio(new_audio_clip)
-    final_clip.set_duration(new_audio_clip.duration)
+    video_clip = mp.VideoFileClip(video_path) 
+    new_audio_clip = mp.AudioFileClip(audio_path)
+    # Check if the video is longer than the new audio
+    if video_clip.duration > new_audio_clip.duration:
+        print(f"   Video ({video_clip.duration:.2f}s) is longer than audio ({new_audio_clip.duration:.2f}s). Speeding up video.")
+        # Calculate the required speed factor
+        speed_factor = video_clip.duration / new_audio_clip.duration
+        # Apply the speed effect to the video track
+        final_video_track = video_clip.fx(vfx.speedx, speed_factor)
+    else:
+        # If audio is longer, trim it to match the video
+        new_audio_clip = new_audio_clip.set_duration(video_clip.duration)
+        final_video_track = video_clip
+
+    # Set the new audio on the (potentially sped-up) video track
+    final_clip = final_video_track.set_audio(new_audio_clip)
+    
+    # --- END NEW LOGIC ---
+
     final_clip.write_videofile(output_path, codec="libx264", audio_codec="aac", logger=None)
-    video_clip.close(); new_audio_clip.close(); final_clip.close()
+    
+    # It's good practice to close all clips
+    video_clip.close()
+    new_audio_clip.close()
+    if 'final_video_track' in locals():
+        final_video_track.close()
+    final_clip.close()
     print(f"   Final combined video saved to {output_path}")
 
-def dialogue_to_video_pipeline(full_dialogue: str, character_description: str, audio_styling_description: str):
+def dialogue_to_video_pipeline(full_dialogue: str, character_description: str, audio_styling_description: str, character_image_gcs_uri: Optional[str] = None):
     """The main pipeline orchestrator."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     dialogue_segments = segment_dialogue(full_dialogue)
     if not dialogue_segments:
         print("Pipeline stopped.")
         return
+
+    final_clips = []
 
     for i, segment_data in enumerate(dialogue_segments):
         print(f"\n--- Processing Segment {i+1}/{len(dialogue_segments)} ---")
@@ -411,10 +466,27 @@ def dialogue_to_video_pipeline(full_dialogue: str, character_description: str, a
         veo_output_uri = f"gs://{VEO_OUTPUT_GCS_BUCKET}/veo_generated_videos/{base_filename}/"
         
         audio_file_name = generate_tts_audio(segment_text, audio_styling_description, tts_audio_path)
-        generate_veo_video(segment_text, character_description, veo_output_uri, veo_local_path)
+        generate_veo_video(segment_text, character_description, character_image_gcs_uri, veo_output_uri, veo_local_path)
         replace_video_audio(veo_local_path, audio_file_name, final_video_path)
+        final_clips.append(final_video_path)
 
-    print("\n✅ Full pipeline completed!")
+    # Concatenate all clips into one final video
+    if final_clips:
+        print("\nConcatenating final clips...")
+        
+        # Load all video clips
+        video_clips = [mp.VideoFileClip(clip) for clip in final_clips]
+        
+        # Concatenate the video clips
+        final_video = mp.concatenate_videoclips(video_clips, method="compose")
+        
+        # Define the final output path
+        final_output_path = os.path.join(OUTPUT_DIR, "final_output.mp4")
+        
+        # Write the final video file
+        final_video.write_videofile(final_output_path, codec="libx264", audio_codec="aac", logger=None)
+        print(f"✅ Full pipeline completed! Final video saved to {final_output_path}")
+
 
 # --- Example Usage ---
 if __name__ == "__main__":
@@ -424,6 +496,8 @@ if __name__ == "__main__":
     """
     character = "A professional and confident CEO in a modern office, speaking directly to the camera"
     # New prompt to guide the style of the generated voices
-    audio_styling = "Speaker 1 has an energetic, and enthusiastic voice. Keep the audio 8 secs long"
+    audio_styling = "Speaker 1 has an energetic, and enthusiastic Indian male voice. Keep the audio 8 secs long"
+
+    CHARACTER_IMAGE_GCS_URI = "gs://veo_exps_prod/CRED_exps/character_images/indian_male.jpg" 
     
-    dialogue_to_video_pipeline(long_dialogue_script, character, audio_styling)
+    dialogue_to_video_pipeline(long_dialogue_script, character, audio_styling, CHARACTER_IMAGE_GCS_URI)
